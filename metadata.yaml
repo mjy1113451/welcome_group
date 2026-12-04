@@ -1,6 +1,6 @@
 name: astrbot_plugin_welcome_bye_group
 display_name: welcome_bye_group
 desc: 加群欢迎，退群被踢提示插件，支持LLM自动生成欢迎，被踢，退群消息。
-version: v1.0.5 
+version: v1.0.6
 author: mjy1113451 
 repo: https://github.com/mjy1113451/welcome_group 
