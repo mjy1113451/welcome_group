@@ -627,37 +627,65 @@ class WelcomePlugin(Star):
         return [Plain(template)]
 
     @classmethod
+    def _get_event_self_id(cls, event: AstrMessageEvent):
+        """获取事件所属机器人账号的 self_id，用于多账号场景的消息路由"""
+        raw = cls._get_raw_message(event)
+        self_id = cls._get_dict_value(raw, "self_id") if raw is not None else None
+        if self_id in (None, ""):
+            getter = getattr(event, "get_self_id", None)
+            if callable(getter):
+                self_id = getter()
+        return self_id
+
+    @classmethod
     async def _send_group_msg(cls, event: AstrMessageEvent, group_id: str, message_list: list):
-        """发送群消息 - 直接使用 bot API，绕过框架的 Reply 组件注入"""
-        try:
-            bot = getattr(event, 'bot', None)
-            if bot and hasattr(bot, 'send_group_msg') and str(group_id).isdigit():
-                # 将消息组件转为 OneBot JSON 格式
-                raw_messages = []
-                for comp in message_list:
-                    if hasattr(comp, 'toDict'):
-                        raw_messages.append(comp.toDict())
-                    elif isinstance(comp, dict):
-                        # 校验 dict 段必须包含 type 和 data 字段，否则跳过并记录告警
-                        if 'type' in comp and 'data' in comp:
-                            raw_messages.append(comp)
-                        else:
-                            logger.warning(
-                                f"WelcomePlugin: 跳过非法消息段 dict={comp!r}，缺少 type 或 data"
-                            )
-                    else:
-                        # 未知类型退化为纯文本（best-effort，不抛错以保证消息至少能发送）
-                        raw_messages.append({"type": "text", "data": {"text": str(comp)}})
-                if not raw_messages:
-                    logger.error(f"WelcomePlugin: 消息段全部非法，跳过发送 -> 群 {group_id}")
-                    return
-                await bot.send_group_msg(group_id=int(group_id), message=raw_messages)
-                logger.info(f"WelcomePlugin: 发送消息成功 -> 群 {group_id}")
-            elif hasattr(event, 'send'):
+        """发送群消息。
+
+        优先走框架 event.send：
+        - 直接 await 不经过 respond.stage，因此不会注入 Reply 组件（issue #39 的 retcode=1400）；
+        - 框架负责各平台消息格式转换与多账号 self_id 路由（issue #50）。
+        框架发送异常时再兜底直连 OneBot API，避免欢迎语被静默丢弃。
+        """
+        if hasattr(event, 'send'):
+            try:
                 await event.send(MessageChain(message_list))
-                logger.info(f"WelcomePlugin: 发送消息成功(event.send) -> 群 {group_id}")
-            else:
-                logger.warning("WelcomePlugin: 无法获取 bot 对象或 send 方法")
+                logger.info(f"WelcomePlugin: 发送消息成功 -> 群 {group_id}")
+                return
+            except Exception as e:
+                logger.warning(f"WelcomePlugin: 框架发送失败，尝试直连 OneBot API -> 群 {group_id}: {e}")
+                logger.error(traceback.format_exc())
+
+        bot = getattr(event, 'bot', None)
+        if not (bot and hasattr(bot, 'send_group_msg') and str(group_id).isdigit()):
+            logger.warning("WelcomePlugin: 无法获取 bot 对象或 send 方法")
+            return
+        try:
+            # 将消息组件转为 OneBot JSON 格式
+            raw_messages = []
+            for comp in message_list:
+                if hasattr(comp, 'toDict'):
+                    raw_messages.append(comp.toDict())
+                elif isinstance(comp, dict):
+                    # 校验 dict 段必须包含 type 和 data 字段，否则跳过并记录告警
+                    if 'type' in comp and 'data' in comp:
+                        raw_messages.append(comp)
+                    else:
+                        logger.warning(
+                            f"WelcomePlugin: 跳过非法消息段 dict={comp!r}，缺少 type 或 data"
+                        )
+                else:
+                    # 未知类型退化为纯文本（best-effort，不抛错以保证消息至少能发送）
+                    raw_messages.append({"type": "text", "data": {"text": str(comp)}})
+            if not raw_messages:
+                logger.error(f"WelcomePlugin: 消息段全部非法，跳过发送 -> 群 {group_id}")
+                return
+            # 多账号接入同一个 aiocqhttp 适配器时必须带 self_id，否则可能路由到错误账号
+            kwargs = {}
+            self_id = cls._get_event_self_id(event)
+            if self_id not in (None, ""):
+                kwargs["self_id"] = self_id
+            await bot.send_group_msg(group_id=int(group_id), message=raw_messages, **kwargs)
+            logger.info(f"WelcomePlugin: 直连发送消息成功 -> 群 {group_id} (self_id: {self_id})")
         except Exception as e:
             logger.error(f"WelcomePlugin: 发送消息失败: {e}")
             logger.error(traceback.format_exc())
