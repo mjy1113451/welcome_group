@@ -627,11 +627,22 @@ class WelcomePlugin(Star):
         return [Plain(template)]
 
     @classmethod
+    def _get_event_self_id(cls, event: AstrMessageEvent):
+        """获取事件所属机器人账号的 self_id，用于多账号场景的消息路由"""
+        raw = cls._get_raw_message(event)
+        self_id = cls._get_dict_value(raw, "self_id") if raw is not None else None
+        if self_id in (None, ""):
+            getter = getattr(event, "get_self_id", None)
+            if callable(getter):
+                self_id = getter()
+        return self_id
+
+    @classmethod
     async def _send_group_msg(cls, event: AstrMessageEvent, group_id: str, message_list: list):
         """发送群消息 - 直接使用 bot API，绕过框架的 Reply 组件注入"""
-        try:
-            bot = getattr(event, 'bot', None)
-            if bot and hasattr(bot, 'send_group_msg') and str(group_id).isdigit():
+        bot = getattr(event, 'bot', None)
+        if bot and hasattr(bot, 'send_group_msg') and str(group_id).isdigit():
+            try:
                 # 将消息组件转为 OneBot JSON 格式
                 raw_messages = []
                 for comp in message_list:
@@ -651,16 +662,29 @@ class WelcomePlugin(Star):
                 if not raw_messages:
                     logger.error(f"WelcomePlugin: 消息段全部非法，跳过发送 -> 群 {group_id}")
                     return
-                await bot.send_group_msg(group_id=int(group_id), message=raw_messages)
-                logger.info(f"WelcomePlugin: 发送消息成功 -> 群 {group_id}")
-            elif hasattr(event, 'send'):
+                # 一个 aiocqhttp 适配器可能同时接入多个 OneBot 账号连接，
+                # 必须带上事件所属的 self_id，否则协议端可能路由到默认/错误账号而发送失败。
+                kwargs = {}
+                self_id = cls._get_event_self_id(event)
+                if self_id not in (None, ""):
+                    kwargs["self_id"] = self_id
+                await bot.send_group_msg(group_id=int(group_id), message=raw_messages, **kwargs)
+                logger.info(f"WelcomePlugin: 发送消息成功 -> 群 {group_id} (self_id: {self_id})")
+                return
+            except Exception as e:
+                # 直连失败（如账号连接抖动、协议端限流）时回退到框架发送路径，避免欢迎语静默丢失
+                logger.warning(f"WelcomePlugin: 直连发送失败，回退框架发送 -> 群 {group_id}: {e}")
+                logger.error(traceback.format_exc())
+
+        if hasattr(event, 'send'):
+            try:
                 await event.send(MessageChain(message_list))
                 logger.info(f"WelcomePlugin: 发送消息成功(event.send) -> 群 {group_id}")
-            else:
-                logger.warning("WelcomePlugin: 无法获取 bot 对象或 send 方法")
-        except Exception as e:
-            logger.error(f"WelcomePlugin: 发送消息失败: {e}")
-            logger.error(traceback.format_exc())
+            except Exception as e:
+                logger.error(f"WelcomePlugin: 发送消息失败: {e}")
+                logger.error(traceback.format_exc())
+        else:
+            logger.warning("WelcomePlugin: 无法获取 bot 对象或 send 方法")
 
     async def _run_test(self, event: AstrMessageEvent, template_field: str, default_key: str, log_label: str, llm_prompt: str, llm_tone: str, resolver=None):
         """测试命令的公共实现：读取模板 -> LLM 生成（可选）-> 构建消息 -> 发送
