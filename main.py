@@ -4,6 +4,7 @@ from astrbot.api import logger
 from astrbot.api.message_components import At, Plain
 import json
 import os
+import re
 import time
 import traceback
 from datetime import datetime
@@ -197,10 +198,7 @@ class WelcomePlugin(Star):
                 )
 
             # 使用 LLM 生成的消息或模板
-            if llm_message:
-                processed = llm_message
-            else:
-                processed = welcome_template.replace("{time}", time_str).replace("{user_id}", str(user_id))
+            processed = self._render_template(llm_message or welcome_template, user_id, time_str)
 
             onebot = self._is_onebot_platform(event, group_id)
             message_list = self._build_onebot_message(processed, user_id, allow_at=onebot)
@@ -263,10 +261,7 @@ class WelcomePlugin(Star):
                 )
 
             # 使用 LLM 生成的消息或模板
-            if llm_message:
-                processed = llm_message
-            else:
-                processed = template.replace("{time}", time_str).replace("{user_id}", str(user_id))
+            processed = self._render_template(llm_message or template, user_id, time_str)
 
             onebot = self._is_onebot_platform(event, group_id)
             message_list = self._build_onebot_message(processed, user_id, allow_at=onebot)
@@ -594,13 +589,30 @@ class WelcomePlugin(Star):
             and str(group_id or "").isdigit()
         )
 
-    @staticmethod
-    def _build_onebot_message(template: str, user_id, allow_at: bool = True) -> list:
+    # 兼容中文输入法常见的全角括号（｛at｝）及括号内空格，统一收敛为半角 {var}，
+    # 避免用户在不同输入法状态下设置的模板变量未被替换。
+    _PLACEHOLDER_PATTERN = re.compile(r"[{｛]\s*(at|time|user_id)\s*[}｝]")
+
+    @classmethod
+    def _normalize_placeholders(cls, template) -> str:
+        """把全角/带空格的模板变量统一为半角 {var} 形式"""
+        text = template if isinstance(template, str) else str(template)
+        return cls._PLACEHOLDER_PATTERN.sub(lambda m: "{" + m.group(1) + "}", text)
+
+    @classmethod
+    def _render_template(cls, template, user_id, time_str: str) -> str:
+        """统一替换模板变量，返回仍由 _build_onebot_message 处理 {at} 的文本"""
+        text = cls._normalize_placeholders(template)
+        return text.replace("{time}", time_str).replace("{user_id}", str(user_id))
+
+    @classmethod
+    def _build_onebot_message(cls, template: str, user_id, allow_at: bool = True) -> list:
         """构建 AstrBot 消息组件列表。
 
         issue #50：allow_at=False（非 OneBot 平台）时把 {at} 降级为纯文本 @<id>——
         At(qq=...) 在官方机器人出站会被静默丢弃（_parse_to_qqofficial 仅序列化 Plain/Image 等）。
         """
+        template = cls._normalize_placeholders(template)
         if "{at}" in template and allow_at:
             parts = template.split("{at}")
             message_list = []
@@ -684,10 +696,7 @@ class WelcomePlugin(Star):
                 f"请为用户 {user_id} 生成一条简短的{llm_prompt}消息，要求{llm_tone}。只返回消息内容。",
             )
 
-        if llm_message:
-            processed = llm_message
-        else:
-            processed = template.replace("{time}", time_str).replace("{user_id}", str(user_id))
+        processed = self._render_template(llm_message or template, user_id, time_str)
 
         onebot = self._is_onebot_platform(event, str(group_id))
         message_list = self._build_onebot_message(processed, user_id, allow_at=onebot)
