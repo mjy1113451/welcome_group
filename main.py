@@ -650,6 +650,32 @@ class WelcomePlugin(Star):
             return True
         return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
+    @staticmethod
+    def _get_wrapped_client(bot):
+        """获取适配器包装对象底层的 OneBot client（若存在）"""
+        for attr in ("client", "bot"):
+            client = getattr(bot, attr, None)
+            if client is not None and client is not bot:
+                return client
+        return None
+
+    @classmethod
+    def _send_group_msg_supports_self_id(cls, bot) -> bool:
+        """同时校验包装层与底层 client 的 send_group_msg 是否支持 self_id。
+
+        适配器包装层的 send_group_msg 常见 *args/**kwargs 转发，仅看包装层签名会误判；
+        底层 client 若可获取，也需确认其签名接受 self_id。
+        """
+        if not cls._supports_keyword(bot.send_group_msg, "self_id"):
+            return False
+        client = cls._get_wrapped_client(bot)
+        if client is None:
+            return True
+        client_method = getattr(client, "send_group_msg", None)
+        if client_method is None:
+            return True
+        return cls._supports_keyword(client_method, "self_id")
+
     @classmethod
     async def _send_group_msg(cls, event: AstrMessageEvent, group_id: str, message_list: list):
         """发送群消息。
@@ -693,12 +719,25 @@ class WelcomePlugin(Star):
                 logger.error(f"WelcomePlugin: 消息段全部非法，跳过发送 -> 群 {group_id}")
                 return
             # 多账号接入同一个 aiocqhttp 适配器时必须带 self_id，否则可能路由到错误账号；
-            # 但部分适配器的 send_group_msg 不接受该参数，需先校验签名再传入。
+            # 但部分适配器的 send_group_msg 不接受该参数，需同时校验包装层与底层 client 签名。
             kwargs = {}
             self_id = cls._get_event_self_id(event)
-            if self_id not in (None, "") and cls._supports_keyword(bot.send_group_msg, "self_id"):
+            if self_id not in (None, "") and cls._send_group_msg_supports_self_id(bot):
                 kwargs["self_id"] = self_id
-            await bot.send_group_msg(group_id=int(group_id), message=raw_messages, **kwargs)
+            try:
+                await bot.send_group_msg(group_id=int(group_id), message=raw_messages, **kwargs)
+            except TypeError as e:
+                # 包装层签名带 **kwargs 但底层 client 不接受 self_id 时，退化为不带该参数重试一次
+                if "self_id" in kwargs and "self_id" in str(e):
+                    logger.warning(
+                        f"WelcomePlugin: 适配器底层不接受 self_id，改为不带该参数重试 -> 群 {group_id}: {e}"
+                    )
+                    retry_kwargs = dict(kwargs)
+                    retry_kwargs.pop("self_id", None)
+                    await bot.send_group_msg(group_id=int(group_id), message=raw_messages, **retry_kwargs)
+                    logger.info(f"WelcomePlugin: 直连发送消息成功(无 self_id) -> 群 {group_id}")
+                    return
+                raise
             logger.info(f"WelcomePlugin: 直连发送消息成功 -> 群 {group_id} (self_id: {kwargs.get('self_id')})")
         except Exception as e:
             logger.error(f"WelcomePlugin: 发送消息失败: {e}")
