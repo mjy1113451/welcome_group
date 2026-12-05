@@ -32,10 +32,11 @@
     "hint": "开启后将使用 LLM 模型自动生成欢迎/退群/被踢消息"
   },
   "llm_provider_id": {
-    "description": "LLM 模型供应商 ID（留空则使用当前聊天的 provider）",
+    "description": "用于生成消息的对话模型，下拉选项来自 AstrBot 已配置的模型；留空则使用当前聊天的模型",
     "type": "string",
     "default": "",
-    "title": "LLM Provider ID",
-    "hint": "可在 /welcome llm_list 中查看可用的 provider"
+    "title": "LLM 模型供应商",
+    "hint": "从 AstrBot 已配置的对话模型中选择，无需手动填写 ID",
+    "_special": "select_provider"
   }
 }
