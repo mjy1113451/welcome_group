@@ -2,6 +2,7 @@ from astrbot.api.event import filter, AstrMessageEvent, MessageChain
 from astrbot.api.star import Context, Star, register
 from astrbot.api import logger
 from astrbot.api.message_components import At, Plain
+import inspect
 import json
 import os
 import re
@@ -637,6 +638,18 @@ class WelcomePlugin(Star):
                 self_id = getter()
         return self_id
 
+    @staticmethod
+    def _supports_keyword(func, keyword: str) -> bool:
+        """判断可调用对象是否接受指定关键字参数（显式声明或 **kwargs）"""
+        try:
+            params = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            # 无法获取签名时按不支持处理，避免传入未知参数导致调用失败
+            return False
+        if keyword in params:
+            return True
+        return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
     @classmethod
     async def _send_group_msg(cls, event: AstrMessageEvent, group_id: str, message_list: list):
         """发送群消息。
@@ -679,13 +692,14 @@ class WelcomePlugin(Star):
             if not raw_messages:
                 logger.error(f"WelcomePlugin: 消息段全部非法，跳过发送 -> 群 {group_id}")
                 return
-            # 多账号接入同一个 aiocqhttp 适配器时必须带 self_id，否则可能路由到错误账号
+            # 多账号接入同一个 aiocqhttp 适配器时必须带 self_id，否则可能路由到错误账号；
+            # 但部分适配器的 send_group_msg 不接受该参数，需先校验签名再传入。
             kwargs = {}
             self_id = cls._get_event_self_id(event)
-            if self_id not in (None, ""):
+            if self_id not in (None, "") and cls._supports_keyword(bot.send_group_msg, "self_id"):
                 kwargs["self_id"] = self_id
             await bot.send_group_msg(group_id=int(group_id), message=raw_messages, **kwargs)
-            logger.info(f"WelcomePlugin: 直连发送消息成功 -> 群 {group_id} (self_id: {self_id})")
+            logger.info(f"WelcomePlugin: 直连发送消息成功 -> 群 {group_id} (self_id: {kwargs.get('self_id')})")
         except Exception as e:
             logger.error(f"WelcomePlugin: 发送消息失败: {e}")
             logger.error(traceback.format_exc())
