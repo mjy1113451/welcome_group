@@ -159,10 +159,10 @@ git clone https://github.com/mjy1113451/welcome_group.git
 |------|--------------------------|----------------|
 | 配置指令（/welcome 等） | ✅ | ✅（跨平台可用） |
 | 入群欢迎 / 退群 / 被踢通知 | ✅ | ⚠️ 依赖 core 事件推送：当前 AstrBot 不推送 group_increase/group_decrease，**暂不支持**，待 core 补充 member_notice 能力后自动生效 |
-| 消息发送 | OneBot `send_group_msg` | 框架通用 `event.send(...)`（UMO 路径） |
+| 消息发送 | 优先框架通用 `event.send(...)`，失败时兜底 OneBot `send_group_msg` | 框架通用 `event.send(...)`（UMO 路径） |
 | `{at}` 提及 | At 组件 | 降级为纯文本 `@<id>`（At 在官方出站被静默丢弃） |
 
-非 OneBot 平台插件会自动检测并降级：发送走通用路径、`{at}` 降级纯文本；发送为可失败操作，失败记录日志、不做无界重试。
+非 OneBot 平台插件会自动检测并降级：`{at}` 降级纯文本。发送优先走框架通用 `event.send(...)`（直接 await 不经过 respond.stage，不会注入 Reply 组件；由框架处理跨平台转换与多账号 `self_id` 路由），框架发送失败时再兜底直连 OneBot `send_group_msg`；发送失败记录日志、不做无界重试。
 
 ---
 

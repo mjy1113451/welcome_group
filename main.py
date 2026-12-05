@@ -2,6 +2,7 @@ from astrbot.api.event import filter, AstrMessageEvent, MessageChain
 from astrbot.api.star import Context, Star, register
 from astrbot.api import logger
 from astrbot.api.message_components import At, Plain
+import inspect
 import json
 import os
 import re
@@ -627,37 +628,117 @@ class WelcomePlugin(Star):
         return [Plain(template)]
 
     @classmethod
-    async def _send_group_msg(cls, event: AstrMessageEvent, group_id: str, message_list: list):
-        """发送群消息 - 直接使用 bot API，绕过框架的 Reply 组件注入"""
+    def _get_event_self_id(cls, event: AstrMessageEvent):
+        """获取事件所属机器人账号的 self_id，用于多账号场景的消息路由"""
+        raw = cls._get_raw_message(event)
+        self_id = cls._get_dict_value(raw, "self_id") if raw is not None else None
+        if self_id in (None, ""):
+            getter = getattr(event, "get_self_id", None)
+            if callable(getter):
+                self_id = getter()
+        return self_id
+
+    @staticmethod
+    def _supports_keyword(func, keyword: str) -> bool:
+        """判断可调用对象是否接受指定关键字参数（显式声明或 **kwargs）"""
         try:
-            bot = getattr(event, 'bot', None)
-            if bot and hasattr(bot, 'send_group_msg') and str(group_id).isdigit():
-                # 将消息组件转为 OneBot JSON 格式
-                raw_messages = []
-                for comp in message_list:
-                    if hasattr(comp, 'toDict'):
-                        raw_messages.append(comp.toDict())
-                    elif isinstance(comp, dict):
-                        # 校验 dict 段必须包含 type 和 data 字段，否则跳过并记录告警
-                        if 'type' in comp and 'data' in comp:
-                            raw_messages.append(comp)
-                        else:
-                            logger.warning(
-                                f"WelcomePlugin: 跳过非法消息段 dict={comp!r}，缺少 type 或 data"
-                            )
-                    else:
-                        # 未知类型退化为纯文本（best-effort，不抛错以保证消息至少能发送）
-                        raw_messages.append({"type": "text", "data": {"text": str(comp)}})
-                if not raw_messages:
-                    logger.error(f"WelcomePlugin: 消息段全部非法，跳过发送 -> 群 {group_id}")
-                    return
-                await bot.send_group_msg(group_id=int(group_id), message=raw_messages)
-                logger.info(f"WelcomePlugin: 发送消息成功 -> 群 {group_id}")
-            elif hasattr(event, 'send'):
+            params = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            # 无法获取签名时按不支持处理，避免传入未知参数导致调用失败
+            return False
+        if keyword in params:
+            return True
+        return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    @staticmethod
+    def _get_wrapped_client(bot):
+        """获取适配器包装对象底层的 OneBot client（若存在）"""
+        for attr in ("client", "bot"):
+            client = getattr(bot, attr, None)
+            if client is not None and client is not bot:
+                return client
+        return None
+
+    @classmethod
+    def _send_group_msg_supports_self_id(cls, bot) -> bool:
+        """同时校验包装层与底层 client 的 send_group_msg 是否支持 self_id。
+
+        适配器包装层的 send_group_msg 常见 *args/**kwargs 转发，仅看包装层签名会误判；
+        底层 client 若可获取，也需确认其签名接受 self_id。
+        """
+        if not cls._supports_keyword(bot.send_group_msg, "self_id"):
+            return False
+        client = cls._get_wrapped_client(bot)
+        if client is None:
+            return True
+        client_method = getattr(client, "send_group_msg", None)
+        if client_method is None:
+            return True
+        return cls._supports_keyword(client_method, "self_id")
+
+    @classmethod
+    async def _send_group_msg(cls, event: AstrMessageEvent, group_id: str, message_list: list):
+        """发送群消息。
+
+        优先走框架 event.send：
+        - 直接 await 不经过 respond.stage，因此不会注入 Reply 组件（issue #39 的 retcode=1400）；
+        - 框架负责各平台消息格式转换与多账号 self_id 路由（issue #50）。
+        框架发送异常时再兜底直连 OneBot API，避免欢迎语被静默丢弃。
+        """
+        if hasattr(event, 'send'):
+            try:
                 await event.send(MessageChain(message_list))
-                logger.info(f"WelcomePlugin: 发送消息成功(event.send) -> 群 {group_id}")
-            else:
-                logger.warning("WelcomePlugin: 无法获取 bot 对象或 send 方法")
+                logger.info(f"WelcomePlugin: 发送消息成功 -> 群 {group_id}")
+                return
+            except Exception as e:
+                logger.warning(f"WelcomePlugin: 框架发送失败，尝试直连 OneBot API -> 群 {group_id}: {e}")
+                logger.error(traceback.format_exc())
+
+        bot = getattr(event, 'bot', None)
+        if not (bot and hasattr(bot, 'send_group_msg') and str(group_id).isdigit()):
+            logger.warning("WelcomePlugin: 无法获取 bot 对象或 send 方法")
+            return
+        try:
+            # 将消息组件转为 OneBot JSON 格式
+            raw_messages = []
+            for comp in message_list:
+                if hasattr(comp, 'toDict'):
+                    raw_messages.append(comp.toDict())
+                elif isinstance(comp, dict):
+                    # 校验 dict 段必须包含 type 和 data 字段，否则跳过并记录告警
+                    if 'type' in comp and 'data' in comp:
+                        raw_messages.append(comp)
+                    else:
+                        logger.warning(
+                            f"WelcomePlugin: 跳过非法消息段 dict={comp!r}，缺少 type 或 data"
+                        )
+                else:
+                    # 未知类型退化为纯文本（best-effort，不抛错以保证消息至少能发送）
+                    raw_messages.append({"type": "text", "data": {"text": str(comp)}})
+            if not raw_messages:
+                logger.error(f"WelcomePlugin: 消息段全部非法，跳过发送 -> 群 {group_id}")
+                return
+            # 多账号接入同一个 aiocqhttp 适配器时必须带 self_id，否则可能路由到错误账号；
+            # 但部分适配器的 send_group_msg 不接受该参数，需同时校验包装层与底层 client 签名。
+            kwargs = {}
+            self_id = cls._get_event_self_id(event)
+            if self_id not in (None, "") and cls._send_group_msg_supports_self_id(bot):
+                kwargs["self_id"] = self_id
+            try:
+                await bot.send_group_msg(group_id=int(group_id), message=raw_messages, **kwargs)
+            except TypeError as e:
+                # 包装层签名带 **kwargs 但底层 client 不接受 self_id 时，退化为不带该参数重试一次
+                if "self_id" in kwargs and "self_id" in str(e):
+                    logger.warning(
+                        f"WelcomePlugin: 适配器底层不接受 self_id，改为不带该参数重试 -> 群 {group_id}: {e}"
+                    )
+                    retry_kwargs = dict(kwargs)
+                    retry_kwargs.pop("self_id", None)
+                    await bot.send_group_msg(group_id=int(group_id), message=raw_messages, **retry_kwargs)
+                    logger.info(f"WelcomePlugin: 直连发送消息成功(无 self_id) -> 群 {group_id}")
+                    return
+                raise
+            logger.info(f"WelcomePlugin: 直连发送消息成功 -> 群 {group_id} (self_id: {kwargs.get('self_id')})")
         except Exception as e:
             logger.error(f"WelcomePlugin: 发送消息失败: {e}")
             logger.error(traceback.format_exc())
