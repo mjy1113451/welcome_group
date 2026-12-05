@@ -13,7 +13,17 @@ from pathlib import Path
 
 @register("welcome_group", "User", "QQ群新人入群自动欢迎插件", "1.0.5", "https://github.com/mjy1113451/welcome_group")
 class WelcomePlugin(Star):
-    def __init__(self, context: Context):
+    # AstrBot 插件配置界面（_conf_schema.json）中的全局配置项及其默认值
+    _ASTRBOT_CONFIG_DEFAULTS = {
+        "global_enabled": False,
+        "global_welcome_message": "欢迎 {at} 加入本群！当前时间：{time}",
+        "global_leave_message": "{user_id} 离开了本群。",
+        "global_kick_message": "{user_id} 被移出了本群。",
+        "llm_enabled": False,
+        "llm_provider_id": "",
+    }
+
+    def __init__(self, context: Context, config=None):
         super().__init__(context)
         try:
             from astrbot.api.star import StarTools
@@ -25,7 +35,24 @@ class WelcomePlugin(Star):
             self.data_dir.mkdir(parents=True, exist_ok=True)
 
         self.config_path = self.data_dir / "config.json"
+        # AstrBot 注入的插件配置（旧版本不传时为 None）
+        self.astrbot_config = config if isinstance(config, dict) else None
         self.config = self.load_config()
+        self._apply_astrbot_config()
+
+    def _apply_astrbot_config(self):
+        """合并 AstrBot 插件配置界面中的全局配置。
+
+        旧版 __init__ 只接收 context，AstrBot 传入 config 时触发 TypeError 后配置被丢弃，
+        导致在插件配置界面开启全局模式后实际不生效、bot 不发欢迎语。
+        仅当界面值偏离默认值（即用户显式修改过）时才覆盖本地配置，
+        避免界面默认值把通过命令开启的群/全局配置覆盖掉。
+        """
+        if not self.astrbot_config:
+            return
+        for key, default in self._ASTRBOT_CONFIG_DEFAULTS.items():
+            if key in self.astrbot_config and self.astrbot_config[key] != default:
+                self.config[key] = self.astrbot_config[key]
 
     def _get_default_config(self):
         return {
@@ -58,11 +85,23 @@ class WelcomePlugin(Star):
         return default_config
 
     def save_config(self):
+        # 同步全局配置到 AstrBot 插件配置，保证命令修改与配置界面一致且可持久化
+        if self.astrbot_config is not None:
+            for key in self._ASTRBOT_CONFIG_DEFAULTS:
+                if key in self.astrbot_config:
+                    self.astrbot_config[key] = self.config.get(key, self.astrbot_config[key])
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
                 json.dump(self.config, f, indent=4, ensure_ascii=False)
         except Exception as e:
             logger.error(f"保存配置文件失败: {e}")
+        if self.astrbot_config is not None:
+            saver = getattr(self.astrbot_config, "save_config", None)
+            if callable(saver):
+                try:
+                    saver()
+                except Exception as e:
+                    logger.error(f"同步 AstrBot 插件配置失败: {e}")
 
     # ==================== LLM 消息生成 ====================
 
