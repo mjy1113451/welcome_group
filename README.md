@@ -143,9 +143,8 @@ git clone https://github.com/mjy1113451/welcome_group.git
 ### LLM 功能配置
 
 1. 首先在 AstrBot 中配置至少一个 LLM provider（如 OpenAI、DeepSeek 等）
-2. 使用 `/welcome llm_list` 查看可用的 provider ID
-3. 使用 `/welcome llm_provider <id>` 设置要使用的 provider（可选，留空则使用当前聊天的 provider）
-4. 使用 `/welcome llm` 开启 LLM 自动生成功能
+2. 在插件配置界面的「LLM 模型供应商」下拉框中选择已配置的模型（也可用 `/welcome llm_list` 查看、`/welcome llm_provider <id>` 设置；留空则使用当前聊天的 provider）
+3. 使用 `/welcome llm` 或配置界面开启 LLM 自动生成功能
 
 开启 LLM 功能后，插件将使用 AI 模型自动生成欢迎/退群/被踢消息，而非使用静态模板。
 
